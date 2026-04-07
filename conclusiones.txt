@@ -1,0 +1,170 @@
+╔══════════════════════════════════════════════════════════════╗
+║     🔍  HALLAZGOS Y CONCLUSIONES — PRUEBA DE CARGA  🔍       ║
+║              k6 + FakeStore API — Servicio de Login          ║
+╚══════════════════════════════════════════════════════════════╝
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  🎯  OBJETIVO DEL EJERCICIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Evaluar el comportamiento del endpoint POST /auth/login de
+  FakeStore API bajo una carga sostenida de 20 TPS durante
+  1 minuto, validando tiempo de respuesta y tasa de error.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ⚙️  CONFIGURACIÓN DEL ESCENARIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Executor       : constant-arrival-rate
+  TPS            : 20 transacciones por segundo
+  Duración       : 1 minuto
+  VUs asignados  : 30 pre-asignados / 50 máximo
+  Usuarios CSV   : 5 usuarios rotando cíclicamente
+  Endpoint       : POST https://fakestoreapi.com/auth/login
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  📋  THRESHOLDS DEFINIDOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Métrica                  Umbral          Descripción
+  ─────────────────────────────────────────────────────────────
+  http_req_duration p(95)  < 1,500 ms      Tiempo de respuesta
+  error_rate               < 3%            Errores de validación lógica
+  http_req_failed          < 3%            Fallos HTTP (4xx/5xx)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  💡  HALLAZGOS TÉCNICOS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  1. constant-arrival-rate es el executor correcto para TPS
+     ────────────────────────────────────────────────────────
+     A diferencia de "constant-vus" (que controla usuarios
+     concurrentes), este executor garantiza una tasa fija de
+     iteraciones por segundo independientemente del tiempo de
+     respuesta del servidor. Si el servidor se pone lento,
+     constant-vus reduce los TPS reales sin que te des cuenta.
+     constant-arrival-rate no: sigue disparando 20 por segundo
+     y escala los VUs automáticamente para lograrlo.
+     Es el executor correcto cuando el requisito dice "TPS".
+
+  2. La parametrización con CSV es clave para pruebas realistas
+     ────────────────────────────────────────────────────────
+     Usar un solo usuario en todas las iteraciones puede generar
+     resultados optimistas por caché del servidor o sesiones
+     reutilizadas. Rotar entre 5 usuarios distintos simula mejor
+     el comportamiento real de múltiples clientes autenticándose
+     simultáneamente desde distintas sesiones.
+
+  3. indexOf(',') es más robusto que split(',') para el CSV
+     ────────────────────────────────────────────────────────
+     Usar split(',') para parsear el CSV rompe si alguna
+     contraseña contiene una coma. Usando indexOf(',') se
+     encuentra solo el PRIMER separador, dejando el resto del
+     string intacto como contraseña. Pequeño detalle, gran
+     diferencia en robustez.
+
+  4. __VU empieza en 1, no en 0
+     ────────────────────────────────────────────────────────
+     En k6, la variable __VU (identificador del Virtual User)
+     comienza en 1. Usar __VU % N para indexar un array hace
+     que el índice 0 solo se use cuando __VU es múltiplo de N,
+     dejando al primer usuario sub-representado. La corrección
+     es usar (__VU - 1) % N para garantizar distribución uniforme
+     desde el primer VU.
+
+  5. SharedArray optimiza el uso de memoria
+     ────────────────────────────────────────────────────────
+     k6 carga el CSV una sola vez en memoria compartida entre
+     todos los VUs gracias a SharedArray. Sin esto, cada VU
+     leería el archivo por separado, multiplicando el consumo
+     de memoria por el número de VUs activos y afectando los
+     resultados de la prueba con overhead innecesario.
+
+  6. El p(95) es más representativo que el promedio
+     ────────────────────────────────────────────────────────
+     El tiempo promedio puede ocultar picos de latencia graves.
+     Si 5 requests tardan 10 segundos y 95 tardan 100ms, el
+     promedio dice "595ms" y parece aceptable. El p(95) diría
+     "100ms" (bien) pero el p(99) revelaría los 10 segundos.
+     El p(95) es el estándar de la industria para SLAs porque
+     representa la experiencia del 95% de los usuarios reales.
+
+  7. El smoke test como primera línea de defensa
+     ────────────────────────────────────────────────────────
+     Ejecutar 1 iteración antes de la carga completa permite
+     detectar problemas de conectividad, credenciales incorrectas
+     o cambios en la estructura del response sin desperdiciar
+     el presupuesto de carga. Es el equivalente a encender el
+     motor antes de salir a la autopista.
+
+  8. FakeStore API es una API pública con limitaciones reales
+     ────────────────────────────────────────────────────────
+     Al ser un servicio compartido y gratuito, puede presentar:
+     → Latencia variable según la hora del día y la región
+     → Rate limiting no documentado bajo alta carga sostenida
+     → Indisponibilidad esporádica sin aviso previo
+     → Resultados no reproducibles entre ejecuciones
+
+     Esto no invalida el ejercicio, pero sí significa que los
+     resultados deben interpretarse con ese contexto en mente.
+     En un proyecto real se usaría un ambiente dedicado de QA
+     con datos controlados y sin interferencia externa.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ⚠️  LIMITACIONES DEL EJERCICIO
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  → Solo se probó el escenario de carga sostenida (flat load).
+    No se incluyeron ramp-up, ramp-down, spike ni soak tests,
+    que revelarían comportamientos distintos del sistema.
+
+  → Con solo 5 usuarios en el CSV, la rotación es predecible.
+    En producción se esperarían miles de usuarios distintos.
+
+  → No se validó el contenido del token JWT devuelto, solo
+    su presencia. Una validación más completa verificaría
+    la firma, el tiempo de expiración y los claims del token.
+
+  → La prueba no mide el impacto en base de datos ni en
+    servicios dependientes del login (sesiones, auditoría, etc.)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅  CONCLUSIONES FINALES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  ★  k6 demuestra que las pruebas de carga no tienen que ser
+     complejas para ser efectivas. Con ~60 líneas de JavaScript
+     se cubre un escenario completo: parametrización, carga
+     sostenida, validaciones funcionales y reporte automático.
+     La curva de aprendizaje es notablemente baja comparada
+     con herramientas como JMeter o Gatling.
+
+  ★  El executor constant-arrival-rate es la elección correcta
+     cuando el requisito está expresado en TPS. Desacopla la
+     carga del tiempo de respuesta del servidor, lo que da
+     mediciones honestas incluso cuando el sistema se degrada.
+
+  ★  Definir thresholds dentro del script convierte la prueba
+     en un quality gate automatizable: si el sistema no cumple,
+     k6 falla con exit code 99 y puede detener un pipeline de
+     CI/CD antes de que el código llegue a producción.
+
+  ★  Los bugs encontrados durante el desarrollo (índice __VU
+     y parser CSV) son un recordatorio de que las pruebas de
+     carga también son código y también necesitan revisión.
+     Un script con bugs silenciosos puede dar falsos positivos
+     y generar una falsa sensación de seguridad.
+
+  ★  Para escalar este ejercicio en un proyecto real:
+       → Integrar con Grafana + InfluxDB para métricas en vivo
+       → Agregar escenarios de ramp-up, spike y soak test
+       → Parametrizar TPS y duración como variables de entorno:
+            k6 run -e TPS=50 -e DURATION=5m scripts/login_load_test.js
+       → Ejecutar desde CI/CD (GitHub Actions, Jenkins, etc.)
+       → Comparar resultados entre versiones del sistema
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  "Probar el rendimiento después del desarrollo es como
+   revisar el cinturón de seguridad después del accidente.
+   Las pruebas de carga pertenecen al pipeline, no al post-mortem."
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
